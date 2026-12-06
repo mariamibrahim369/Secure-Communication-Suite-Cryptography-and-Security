@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-dotenv
+pycryptodome
+cryptography
+sqlalchemy
+passlib[bcrypt]
+websockets
+pytest
+httpx
