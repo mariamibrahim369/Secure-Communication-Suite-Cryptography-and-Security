@@ -21,3 +21,9 @@ project relies on; keep the ones that end up cited, renumber at the end.
 [7] C. Percival and S. Josefsson, "The scrypt Password-Based Key Derivation Function," RFC 7914, IETF, 2016.
 
 [8] E. Rescorla, "The Transport Layer Security (TLS) Protocol Version 1.3," RFC 8446, IETF, 2018.
+
+[9] D. Bleichenbacher, "Chosen Ciphertext Attacks Against Protocols Based on the RSA Encryption Standard PKCS #1," in *Advances in Cryptology: CRYPTO '98*, LNCS 1462, Springer, 1998, pp. 1–12.
+
+[10] J. Manger, "A Chosen Ciphertext Attack on RSA Optimal Asymmetric Encryption Padding (OAEP) as Standardized in PKCS #1 v2.0," in *Advances in Cryptology: CRYPTO 2001*, LNCS 2139, Springer, 2001, pp. 230–238.
+
+[11] E. Barker, "Recommendation for Key Management: Part 1 – General," NIST SP 800-57 Part 1 Rev. 5, 2020.
