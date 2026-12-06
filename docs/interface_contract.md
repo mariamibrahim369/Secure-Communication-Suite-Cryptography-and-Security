@@ -48,7 +48,7 @@ Mariam Ibrahim owns `test_end_to_end.py` and CI.
 |---|---|---|
 | Message encryption | AES-256-GCM | 32-byte key, 12-byte nonce, 16-byte tag |
 | Session key transport | RSA-OAEP | 2048-bit key, SHA-256, MGF1-SHA-256 |
-| Signatures | RSA-PSS | 2048-bit key, SHA-256, MGF1-SHA-256, max salt length |
+| Signatures | RSA-PSS | 2048-bit key, SHA-256, MGF1-SHA-256, 32-byte salt (= digest size, RFC 8017) |
 | Hashing | SHA-256 | |
 | Key derivation | HKDF-SHA-256 | |
 | Password hashing | bcrypt | |
