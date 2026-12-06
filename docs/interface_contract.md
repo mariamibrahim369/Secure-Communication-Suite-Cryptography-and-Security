@@ -1,3 +1,384 @@
 # Interface Contract
 
-Function names, inputs, outputs and the message format shared by all modules. (To be written Dec 7.)
+**Status:** v1, agreed Dec 7, 2026 · **Maintainer:** Mariam Tarek (architecture & integration)
+
+This document defines what every module **must provide**: function names, inputs,
+outputs and errors. Build your module against it, and you can develop and test it
+without waiting for anyone else.
+
+**Changing the contract:** open a PR that edits this file and tag Mariam Tarek. Do not
+change a signature in code without updating this file in the same PR.
+
+## Who owns what
+
+| Member | Code owned | Team-wide role | React page |
+|---|---|---|---|
+| Mariam Tarek | `rsa_module.py`, `hybrid_crypto.py`, `schemas.py`, `exceptions.py` | Architecture, integration, presentation | Message details |
+| Mariam Ibrahim | `aes_module.py`, `encryption_worker.py` | Test lead / CI | Crypto playground |
+| Lujy | `hashing_module.py`, `integrity_module.py` | Report editor, literature survey | Security dashboard |
+| Jana | `key_management/`, `database/` | Database owner | My Keys |
+| Habiba | `authentication/`, `frontend/src/components/`, `services/api.js` | Frontend lead | Login / Register |
+| Nada | `communication/`, HTTPS setup | Deployment, traffic capture | Chat |
+
+API routes (`app/api/`) belong to the owner of the module they expose:
+`auth_routes` (Habiba), `key_routes` (Jana), `message_routes` (Nada),
+`dashboard_routes` (Lujy). Each owner writes the tests for their own module;
+Mariam Ibrahim owns `test_end_to_end.py` and CI.
+
+---
+
+## 1. Global conventions
+
+| Topic | Rule |
+|---|---|
+| Binary data in Python | Always `bytes`. |
+| Binary data in JSON / DB / frontend | Base64 strings. Use `b64encode` / `b64decode` from `app/schemas.py`. |
+| Keys | PEM-encoded `bytes` (`-----BEGIN PUBLIC KEY-----...`). Never pass library key objects between modules. |
+| Text | Encode with UTF-8 before encrypting; decode with UTF-8 after decrypting. |
+| Timestamps | Unix seconds (UTC), `int`. |
+| Randomness | Only `Crypto.Random.get_random_bytes` or `secrets`. Never `random`. |
+| Comparing secrets / hashes | `hmac.compare_digest`, never `==`. |
+| Failures | Raise the exceptions in section 2. Never return `None` or `False` to signal a security failure (exception: `rsa_verify`, `verify_hash`, `verify_password` return `bool`). |
+| Secrets in logs | Never print or log keys, passwords, plaintext or session keys. |
+| Style | Type hints and a docstring on every public function. |
+
+**Algorithms (fixed for v1):**
+
+| Purpose | Algorithm | Parameters |
+|---|---|---|
+| Message encryption | AES-256-GCM | 32-byte key, 12-byte nonce, 16-byte tag |
+| Session key transport | RSA-OAEP | 2048-bit key, SHA-256, MGF1-SHA-256 |
+| Signatures | RSA-PSS | 2048-bit key, SHA-256, MGF1-SHA-256, max salt length |
+| Hashing | SHA-256 | |
+| Key derivation | HKDF-SHA-256 | |
+| Password hashing | bcrypt | |
+
+---
+
+## 2. Shared exceptions: `app/exceptions.py`
+
+All modules raise these, so callers (API routes, tests) can handle failures in one place.
+
+```
+SecureSuiteError                 base class for everything below
+├── CryptoError
+│   ├── DecryptionError          wrong key, corrupted ciphertext, bad GCM tag
+│   ├── InvalidSignatureError    RSA-PSS signature does not match
+│   ├── IntegrityError           recomputed hash != content_hash
+│   └── ReplayError              message_id already seen
+│       └── ExpiredMessageError  timestamp outside the allowed window
+├── KeyNotFoundError             no key stored for this user / key is locked
+├── AuthenticationError          wrong username or password, bad / expired token
+├── UserExistsError              username already registered
+└── WeakPasswordError            password fails the policy
+```
+
+---
+
+## 3. Shared data models: `app/schemas.py`
+
+Already implemented. Summary:
+
+- **`EncryptedMessage`**: the wire format. Header (`version`, `message_id`, `sender`,
+  `recipient`, `timestamp`, `algorithms`), encrypted content (`encrypted_key`, `nonce`,
+  `ciphertext`, `tag`, base64) and integrity fields (`content_hash` hex, `signature` base64).
+  - `signing_payload() -> bytes`: canonical bytes covering every field except
+    `content_hash` and `signature`. **This is what gets hashed and signed.**
+- **`DecryptedMessage`**: returned only when every check passed.
+- **`Algorithms`**: algorithm names, sent with each message.
+- **`b64encode(bytes) -> str`**, **`b64decode(str) -> bytes`**.
+
+---
+
+## 4. Crypto modules: `app/crypto/`
+
+### 4.1 `aes_module.py`: block cipher *(Mariam Ibrahim)*
+
+```python
+def generate_aes_key() -> bytes
+    """Random 32-byte AES-256 key."""
+
+def aes_encrypt(key: bytes, plaintext: bytes) -> tuple[bytes, bytes, bytes]
+    """AES-256-GCM. Returns (nonce, ciphertext, tag). Fresh random 12-byte nonce per call."""
+
+def aes_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes) -> bytes
+    """Returns plaintext. Raises DecryptionError if the tag does not verify."""
+
+def derive_key(input_key: bytes, info: bytes, salt: bytes | None = None, length: int = 32) -> bytes
+    """HKDF-SHA-256. Derives a sub-key from high-entropy key material
+    (NOT from passwords: use key_storage for that)."""
+```
+
+### 4.2 `rsa_module.py`: public key cryptosystem *(Mariam Tarek)*
+
+```python
+def generate_rsa_keypair(bits: int = 2048) -> tuple[bytes, bytes]
+    """Returns (private_key_pem, public_key_pem). Private PEM is unencrypted:
+    key_storage is responsible for protecting it at rest."""
+
+def rsa_encrypt(public_key_pem: bytes, data: bytes) -> bytes
+    """RSA-OAEP-SHA256. Max input: 190 bytes for a 2048-bit key (enough for an AES key).
+    Raises ValueError if data is too long."""
+
+def rsa_decrypt(private_key_pem: bytes, ciphertext: bytes) -> bytes
+    """Raises DecryptionError on failure."""
+
+def rsa_sign(private_key_pem: bytes, data: bytes) -> bytes
+    """RSA-PSS over SHA-256(data). Pass the raw data; hashing is done inside."""
+
+def rsa_verify(public_key_pem: bytes, data: bytes, signature: bytes) -> bool
+    """True if the signature is valid for data, False otherwise. Never raises on a bad signature."""
+```
+
+### 4.3 `hashing_module.py`: hashing + HMAC *(Lujy)*
+
+```python
+def sha256(data: bytes) -> bytes
+    """Raw 32-byte digest."""
+
+def sha256_hex(data: bytes) -> str
+    """Lowercase hex digest (64 chars)."""
+
+def verify_hash(data: bytes, expected_hex: str) -> bool
+    """Constant-time comparison of sha256_hex(data) with expected_hex."""
+
+def fingerprint(public_key_pem: bytes) -> str
+    """SHA-256 of the key's DER (SubjectPublicKeyInfo) encoding, formatted as
+    uppercase hex pairs joined by colons, e.g. "3A:F1:...:9C" (32 pairs).
+    Users compare fingerprints to confirm they have the right public key."""
+
+def hmac_sha256(key: bytes, data: bytes) -> bytes
+    """HMAC-SHA-256 tag (32 bytes). Proves data was produced by someone holding key."""
+
+def verify_hmac(key: bytes, data: bytes, tag: bytes) -> bool
+    """Constant-time check of an HMAC tag."""
+```
+
+**Hash vs HMAC vs signature:** a plain hash detects *accidental* changes but anyone can
+recompute it. An HMAC needs a shared secret key, so only key holders can produce it
+(used for login tokens, section 6). A signature uses a private key, so *anyone* can
+verify it but only the sender could have made it (used for messages, section 4.5).
+
+### 4.4 `integrity_module.py`: integrity + replay protection *(Lujy)*
+
+```python
+def check_content_hash(message: EncryptedMessage) -> None
+    """Recomputes sha256_hex(message.signing_payload()) and compares it with
+    message.content_hash. Raises IntegrityError on mismatch."""
+
+class ReplayGuard:
+    def __init__(self, window_seconds: int = 300) -> None
+    def check_and_record(self, message_id: str, timestamp: int) -> None
+        """Raises ExpiredMessageError if |now - timestamp| > window_seconds.
+        Raises ReplayError if message_id was already recorded.
+        Otherwise records message_id. IDs older than the window may be forgotten.
+        Must be thread-safe."""
+```
+
+### 4.5 `hybrid_crypto.py`: send/receive pipeline *(Mariam Tarek)*
+
+```python
+def encrypt_message(
+    plaintext: str,
+    sender: str,
+    recipient: str,
+    sender_private_key_pem: bytes,
+    recipient_public_key_pem: bytes,
+) -> EncryptedMessage
+
+def decrypt_message(
+    message: EncryptedMessage,
+    recipient_private_key_pem: bytes,
+    sender_public_key_pem: bytes,
+    replay_guard: ReplayGuard,
+) -> DecryptedMessage
+    """Raises IntegrityError, InvalidSignatureError, ReplayError,
+    ExpiredMessageError or DecryptionError."""
+```
+
+**Send pipeline** (order matters):
+
+1. `session_key = generate_aes_key()`
+2. `nonce, ciphertext, tag = aes_encrypt(session_key, plaintext.encode())`
+3. `encrypted_key = rsa_encrypt(recipient_public_key_pem, session_key)`
+4. Build the `EncryptedMessage` header and encrypted content (base64).
+5. `content_hash = sha256_hex(message.signing_payload())`
+6. `signature = rsa_sign(sender_private_key_pem, message.signing_payload())`
+
+**Receive pipeline** (verify *before* decrypt; cheapest checks first):
+
+1. `check_content_hash(message)` → `IntegrityError`
+2. `rsa_verify(sender_public_key_pem, payload, signature)` → `InvalidSignatureError`
+3. `replay_guard.check_and_record(message_id, timestamp)` → `ReplayError` / `ExpiredMessageError`
+   (done after the signature check, so forged messages cannot "use up" a real message's ID)
+4. `session_key = rsa_decrypt(recipient_private_key_pem, encrypted_key)` → `DecryptionError`
+5. `plaintext = aes_decrypt(session_key, nonce, ciphertext, tag)` → `DecryptionError`
+6. Return `DecryptedMessage` with `sender_fingerprint = fingerprint(sender_public_key_pem)`.
+
+### 4.6 `encryption_worker.py`: threaded encryption *(Mariam Ibrahim)*
+
+Based on the project skeleton. Lets the API encrypt many messages without blocking.
+
+```python
+class EncryptionWorker(threading.Thread):
+    def __init__(self, job_queue: queue.Queue, result_queue: queue.Queue) -> None
+    def run(self) -> None
+        """Takes dicts of encrypt_message() keyword arguments from job_queue,
+        puts (job_id, EncryptedMessage) or (job_id, Exception) into result_queue.
+        Each job dict also carries "job_id". Stops when it receives None."""
+```
+
+Unlike the skeleton, the worker does **not** keep one AES key and cipher object for all
+messages: every message gets a fresh session key and nonce via `encrypt_message()`.
+
+---
+
+## 5. Key management: `app/key_management/` *(Jana)*
+
+### 5.1 `key_storage.py`: keys at rest
+
+```python
+def encrypt_private_key(private_key_pem: bytes, password: str) -> bytes
+    """Derives a key from the password with a slow KDF (scrypt or PBKDF2-HMAC-SHA256,
+    ≥ 600,000 iterations) and a random salt, then encrypts with AES-256-GCM.
+    Returns one self-contained blob (salt + nonce + tag + ciphertext)."""
+
+def decrypt_private_key(blob: bytes, password: str) -> bytes
+    """Raises AuthenticationError if the password is wrong (GCM tag fails)."""
+```
+
+### 5.2 `key_manager.py`: generation, distribution, lifecycle
+
+```python
+def create_user_keys(db: Session, username: str, password: str) -> bytes
+    """Generates an RSA key pair, stores the public key and the encrypted
+    private key in the DB. Returns the public key PEM."""
+
+def get_public_key(db: Session, username: str) -> bytes
+    """Raises KeyNotFoundError."""
+
+def get_fingerprint(db: Session, username: str) -> str
+
+def unlock_private_key(db: Session, username: str, password: str) -> None
+    """Called at login: decrypts the private key and keeps it in memory for the session."""
+
+def get_private_key(username: str) -> bytes
+    """Returns the unlocked private key. Raises KeyNotFoundError if not unlocked."""
+
+def lock_private_key(username: str) -> None
+    """Called at logout: removes the private key from memory."""
+
+def rotate_keys(db: Session, username: str, password: str) -> bytes
+    """New key pair; old public key is marked inactive (kept so old messages still verify).
+    Returns the new public key PEM."""
+```
+
+---
+
+## 6. Authentication: `app/authentication/auth_module.py` *(Habiba)*
+
+```python
+def hash_password(password: str) -> str            # bcrypt
+def verify_password(password: str, password_hash: str) -> bool
+def validate_password_strength(password: str) -> None
+    """Raises WeakPasswordError. Policy: ≥ 8 chars, at least one letter and one digit."""
+
+def register_user(db: Session, username: str, password: str) -> User
+    """Validates, hashes, saves, then calls key_manager.create_user_keys().
+    Raises UserExistsError, WeakPasswordError."""
+
+def authenticate_user(db: Session, username: str, password: str) -> User
+    """Raises AuthenticationError (same error for unknown user and wrong password)."""
+
+def create_access_token(username: str) -> str
+    """Token = base64(username + expiry) + "." + base64(HMAC tag).
+    Tag = hashing_module.hmac_sha256(SECRET_KEY from config, payload). Expires after 1 hour."""
+
+def get_username_from_token(token: str) -> str
+    """Verifies the HMAC tag with verify_hmac() and checks expiry.
+    Raises AuthenticationError if the token is invalid or expired."""
+```
+
+---
+
+## 7. Database: `app/database/` *(Jana)*
+
+`session.py` provides `engine`, `SessionLocal` and a FastAPI dependency `get_db()`.
+
+Minimum tables in `models.py`:
+
+| Table | Columns |
+|---|---|
+| `users` | `id`, `username` (unique), `password_hash`, `created_at` |
+| `keys` | `id`, `user_id`, `public_key_pem`, `encrypted_private_key`, `fingerprint`, `is_active`, `created_at` |
+| `messages` | `id`, `message_id` (unique), `sender`, `recipient`, `timestamp`, `payload_json` (the full `EncryptedMessage`), `created_at` |
+
+---
+
+## 8. Communication: `app/communication/` *(Nada)*
+
+```python
+# communication.py
+def send_message(db: Session, sender: str, recipient: str, plaintext: str) -> EncryptedMessage
+    """Fetches keys, calls encrypt_message(), stores it, pushes it over WebSocket."""
+
+def get_inbox(db: Session, username: str) -> list[EncryptedMessage]
+
+def open_message(db: Session, username: str, message_id: str) -> DecryptedMessage
+    """Calls decrypt_message() with the user's unlocked private key."""
+
+# websocket_manager.py
+class WebSocketManager:
+    async def connect(self, username: str, websocket: WebSocket) -> None
+    def disconnect(self, username: str) -> None
+    async def send_to_user(self, username: str, message: EncryptedMessage) -> None
+```
+
+---
+
+## 9. HTTP API: `app/api/`
+
+All routes are under `/api`, served over **HTTPS** only. Protected routes need
+`Authorization: Bearer <token>`. Errors return `{"detail": "<message>"}`.
+
+| Method | Path | Body | Response | Auth |
+|---|---|---|---|---|
+| POST | `/api/auth/register` | `{username, password}` | `{username, fingerprint}` | no |
+| POST | `/api/auth/login` | `{username, password}` | `{access_token, token_type}` | no |
+| POST | `/api/auth/logout` | none | `{ok}` | yes |
+| GET | `/api/keys/{username}` | none | `{username, public_key_pem, fingerprint}` | yes |
+| POST | `/api/keys/rotate` | `{password}` | `{public_key_pem, fingerprint}` | yes |
+| POST | `/api/messages/send` | `{recipient, plaintext}` | `EncryptedMessage` | yes |
+| GET | `/api/messages/inbox` | none | `list[EncryptedMessage]` | yes |
+| GET | `/api/messages/{message_id}` | none | `{encrypted: EncryptedMessage, decrypted: DecryptedMessage \| null, error: str \| null}` | yes |
+| GET | `/api/dashboard/stats` | none | counts and recent activity | yes |
+| WS | `/ws?token=<token>` | none | pushes `EncryptedMessage` JSON | yes |
+
+`GET /api/messages/{message_id}` feeds the **message details panel**: when a check
+fails, `decrypted` is `null` and `error` names the failed check (e.g. `"InvalidSignatureError"`).
+
+**Error → HTTP status mapping** (done once, in `main.py`):
+
+| Exception | Status |
+|---|---|
+| `AuthenticationError` | 401 |
+| `KeyNotFoundError` | 404 |
+| `UserExistsError` | 409 |
+| `WeakPasswordError` | 422 |
+| `CryptoError` (all subclasses) | 400 |
+
+---
+
+## 10. Design decisions and known limitations
+
+- **Server-side keys.** Private keys live on the server, encrypted with the user's
+  password, and are unlocked only in memory during a login session. This keeps all
+  cryptography in Python, as the project requires. The trade-off: a compromised running
+  server could read unlocked keys. A real messenger would keep keys on the client.
+- **Metadata is visible.** The server can see the header (who, to whom, when), but not
+  the content.
+- **Messages use signatures, not HMAC.** An HMAC key is shared, so the recipient
+  could forge a message "from" the sender. A signature proves the sender alone made it
+  (non-repudiation).
+- **Replay cache is in memory.** Restarting the server clears it. Acceptable for this
+  project; the timestamp window still blocks old replays.

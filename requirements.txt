@@ -1,12 +1,25 @@
-fastapi
-uvicorn[standard]
-pydantic
-pydantic-settings
-python-dotenv
-pycryptodome
-cryptography
-sqlalchemy
-passlib[bcrypt]
-websockets
-pytest
-httpx
+# Secure Communication Suite: Python dependencies
+# Install with:  pip install -r requirements.txt   (Python 3.12)
+# Versions are pinned so every team member and the demo machine run the same code.
+# To upgrade a package, change it here in a PR and run the full test suite.
+
+# --- Web framework (API, WebSockets, HTTPS server) ---
+fastapi==0.165.2
+uvicorn[standard]==0.55.0      # ASGI server; [standard] adds WebSocket + TLS support
+websockets==17.4
+
+# --- Data validation and settings ---
+pydantic==2.14.4               # message format (app/schemas.py)
+pydantic-settings==2.16.4      # loads app/config.py settings from .env
+python-dotenv==1.2.4
+
+# --- Cryptography ---
+pycryptodome==4.7.0            # AES-GCM, RSA-OAEP/PSS, SHA-256, HMAC, HKDF, scrypt
+bcrypt==5.1.0                  # password hashing
+
+# --- Database ---
+SQLAlchemy==2.1.10
+
+# --- Testing ---
+pytest==9.2.0
+httpx==0.29.0                  # required by FastAPI's TestClient

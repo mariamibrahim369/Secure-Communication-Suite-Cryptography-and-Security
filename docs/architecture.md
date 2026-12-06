@@ -1,1 +1,261 @@
 # System Architecture
+
+**Owner:** Mariam Tarek · **Related:** [interface_contract.md](interface_contract.md) (exact function signatures)
+
+This document explains *how the Secure Communication Suite is put together*: its layers,
+how data flows through them, and which threat each design choice defends against.
+The interface contract says *what* each function does; this document says *why* and *where*.
+
+---
+
+## 1. Security objectives
+
+| Objective | Meaning | Provided by |
+|---|---|---|
+| **Confidentiality** | Only the recipient can read a message | AES-256-GCM (content) + RSA-OAEP (session key) + TLS (transport) |
+| **Integrity** | Any change to a message is detected | SHA-256 `content_hash` + AES-GCM tag |
+| **Authenticity** | The receiver knows who sent the message | RSA-PSS signature + public key fingerprints |
+| **Non-repudiation** | The sender cannot deny sending it | RSA-PSS (only the sender holds the private key) |
+| **Freshness** | Old messages cannot be re-sent | `message_id` + `timestamp` checked by `ReplayGuard` |
+| **Access control** | Only registered, logged-in users can act | bcrypt passwords + HMAC-signed tokens |
+| **Protection at rest** | A stolen database does not reveal keys | Private keys encrypted with a password-derived key (scrypt/PBKDF2 + AES-GCM) |
+
+---
+
+## 2. Layered architecture
+
+The backend is split into layers. **Each layer may only call the layers below it**, never
+above. This keeps crypto code independent of the web framework, so it can be unit-tested
+on its own and reused (e.g. by the encryption worker).
+
+```mermaid
+flowchart TB
+    subgraph Client["Frontend (React)"]
+        UI["Pages: Login · Chat · Message details · My Keys · Dashboard · Crypto playground"]
+        APIJS["services/api.js"]
+    end
+
+    subgraph L1["1. API layer: app/api/"]
+        R["auth_routes · key_routes · message_routes · dashboard_routes · /ws"]
+    end
+
+    subgraph L2["2. Service layer"]
+        AUTH["authentication/<br/>auth_module"]
+        COMM["communication/<br/>communication · websocket_manager"]
+        KM["key_management/<br/>key_manager · key_storage"]
+    end
+
+    subgraph L3["3. Crypto layer: app/crypto/"]
+        HY["hybrid_crypto"]
+        AES["aes_module"]
+        RSA["rsa_module"]
+        HASH["hashing_module"]
+        INT["integrity_module"]
+        W["encryption_worker"]
+    end
+
+    subgraph L4["4. Data layer: app/database/"]
+        DB[("SQLite<br/>users · keys · messages")]
+    end
+
+    SH["Shared by all layers: schemas.py · exceptions.py · config.py"]
+
+    UI --> APIJS -->|"HTTPS / WSS"| R
+    R --> AUTH & COMM & KM
+    AUTH --> KM
+    COMM --> HY & KM
+    KM --> RSA & AES & HASH
+    W --> HY
+    HY --> AES & RSA & HASH & INT
+    INT --> HASH
+    AUTH & COMM & KM --> DB
+```
+
+| Layer | Responsibility | Must NOT |
+|---|---|---|
+| **API** | Parse HTTP requests, check the token, call one service function, return JSON | Contain crypto or SQL |
+| **Service** | Business logic: who may do what, fetching keys, storing messages | Implement crypto algorithms itself |
+| **Crypto** | Pure functions: bytes in, bytes out | Touch the database, HTTP or global state (except `ReplayGuard`) |
+| **Data** | Tables and DB sessions | Contain business logic |
+
+`schemas.py`, `exceptions.py` and `config.py` are shared by every layer and import nothing
+from the rest of the app, which prevents circular imports.
+
+---
+
+## 3. Components
+
+| Component | Owner | Role |
+|---|---|---|
+| `aes_module` | Mariam Ibrahim | Encrypts message content (AES-256-GCM); derives sub-keys (HKDF) |
+| `rsa_module` | Mariam Tarek | Key pairs; encrypts the session key (OAEP); signs and verifies (PSS) |
+| `hashing_module` | Lujy | SHA-256 digests, HMAC, public key fingerprints |
+| `integrity_module` | Lujy | Checks `content_hash`; blocks replayed and expired messages |
+| `hybrid_crypto` | Mariam Tarek | Runs the full send / receive pipelines in the correct order |
+| `encryption_worker` | Mariam Ibrahim | Encrypts messages on background threads (queue-based) |
+| `key_storage` | Jana | Encrypts private keys at rest with a password-derived key |
+| `key_manager` | Jana | Key generation, distribution (public keys), unlock/lock, rotation |
+| `auth_module` | Habiba | Registration, bcrypt password checks, HMAC-signed tokens |
+| `communication` | Nada | Send, inbox and open-message logic; connects services to crypto |
+| `websocket_manager` | Nada | Real-time delivery of new messages |
+| `database` | Jana | SQLAlchemy models and sessions |
+| Frontend | Habiba (lead) + one page per member | User interface |
+
+---
+
+## 4. Main flows
+
+### 4.1 Registration and login
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant API as auth_routes
+    participant A as auth_module
+    participant K as key_manager
+    participant DB as Database
+
+    U->>API: POST /register {username, password}
+    API->>A: register_user()
+    A->>A: validate_password_strength(), hash_password() (bcrypt)
+    A->>DB: save user
+    A->>K: create_user_keys(password)
+    K->>K: generate_rsa_keypair()
+    K->>K: encrypt_private_key(private, password)
+    K->>DB: store public key, encrypted private key, fingerprint
+    API-->>U: {username, fingerprint}
+
+    U->>API: POST /login {username, password}
+    API->>A: authenticate_user()
+    A->>K: unlock_private_key(password) (kept in memory only)
+    A->>A: create_access_token() (HMAC-signed)
+    API-->>U: {access_token}
+```
+
+The password is used twice and stored zero times: bcrypt checks the login, and a separate
+slow KDF turns it into the key that unlocks the private key.
+
+### 4.2 Sending a message (hybrid encryption)
+
+```mermaid
+sequenceDiagram
+    actor A as Alice (sender)
+    participant C as communication
+    participant H as hybrid_crypto
+    participant DB as Database
+    participant WS as websocket_manager
+    actor B as Bob (recipient)
+
+    A->>C: POST /messages/send {recipient: bob, plaintext}
+    C->>C: get Alice's unlocked private key, Bob's public key
+    C->>H: encrypt_message()
+    Note over H: 1. random AES-256 session key<br/>2. AES-GCM encrypt plaintext → nonce, ciphertext, tag<br/>3. RSA-OAEP encrypt session key with Bob's public key<br/>4. build EncryptedMessage<br/>5. content_hash = SHA-256(signing_payload)<br/>6. signature = RSA-PSS(Alice's private key)
+    H-->>C: EncryptedMessage
+    C->>DB: store (encrypted only)
+    C->>WS: push to Bob
+    WS-->>B: EncryptedMessage
+```
+
+### 4.3 Receiving a message
+
+```mermaid
+sequenceDiagram
+    actor B as Bob
+    participant C as communication
+    participant H as hybrid_crypto
+
+    B->>C: GET /messages/{id}
+    C->>H: decrypt_message(Bob's private key, Alice's public key)
+    Note over H: 1. recompute content_hash → IntegrityError<br/>2. verify RSA-PSS signature → InvalidSignatureError<br/>3. ReplayGuard → ReplayError / ExpiredMessageError<br/>4. RSA-OAEP decrypt session key → DecryptionError<br/>5. AES-GCM decrypt + check tag → DecryptionError
+    H-->>C: DecryptedMessage (all checks passed)
+    C-->>B: {encrypted, decrypted, error: null}
+```
+
+**Verify before decrypt:** the cheap checks (hash, signature, replay) run first, so a forged
+or replayed message is rejected before any private-key decryption happens.
+If any step fails, the details panel shows which one.
+
+**Why hybrid?** RSA can only encrypt ~190 bytes and is orders of magnitude slower than AES
+(our benchmarks in `test_results.md` will measure the exact difference).
+AES is fast but needs both sides to share a key. Hybrid encryption uses each for what it
+is good at: AES encrypts the data, RSA delivers the AES key.
+
+---
+
+## 5. Data protection: in transit and at rest
+
+**Two independent layers of encryption in transit (defence in depth):**
+
+```
+┌────────────────── TLS (HTTPS / WSS) ───────────────────┐
+│  ┌──────────── Application-level hybrid ────────────┐  │
+│  │ AES-GCM ciphertext + RSA-encrypted key + signature│  │
+│  └──────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
+```
+
+- **TLS** protects everything on the network, including passwords and tokens. It ends at
+  the server.
+- **Hybrid encryption** protects message content end-to-end: the server stores and forwards
+  ciphertext it cannot read.
+- Traffic captures (Wireshark) should show only TLS records. Messages stored in the
+  database should show only ciphertext.
+
+**At rest:**
+
+| Data | Stored as |
+|---|---|
+| Passwords | bcrypt hash (salted, slow) |
+| Private keys | AES-256-GCM ciphertext under a scrypt/PBKDF2-derived key |
+| Public keys, fingerprints | Plain (they are public by design) |
+| Messages | Full `EncryptedMessage`: ciphertext only |
+| Secrets (`SECRET_KEY`) | `.env` file, never committed (see `.env.example`) |
+| TLS certificates | `certs/`, never committed |
+
+---
+
+## 6. Threat model
+
+| Threat | Attack | Defence | Detected by |
+|---|---|---|---|
+| Eavesdropping | Attacker sniffs network traffic | TLS + AES-GCM content encryption | Not readable |
+| Tampering | Attacker modifies ciphertext or header | SHA-256 hash, RSA-PSS signature, GCM tag | `IntegrityError`, `InvalidSignatureError`, `DecryptionError` |
+| Impersonation | Attacker sends a message "from" Alice | RSA-PSS signature with Alice's private key | `InvalidSignatureError` |
+| Replay | Attacker re-sends a captured valid message | Unique `message_id` + timestamp window | `ReplayError`, `ExpiredMessageError` |
+| Key substitution | Attacker swaps in their own public key | Fingerprint comparison between users | User sees a different fingerprint |
+| Database theft | Attacker copies the database | bcrypt hashes, encrypted private keys, ciphertext-only messages | Nothing useful exposed |
+| Password guessing | Brute-force login | bcrypt (slow) + password policy | `AuthenticationError` |
+| User enumeration | Probe which usernames exist | Identical error for unknown user and wrong password | Not distinguishable |
+| Token forgery | Craft or extend a login token | HMAC-SHA-256 with server secret + expiry | `AuthenticationError` |
+| Nonce reuse | Same AES key + nonce used twice | Fresh session key and nonce per message | Prevented by design |
+
+Out of scope and known limitations are listed in section 10 of the
+[interface contract](interface_contract.md#10-design-decisions-and-known-limitations).
+
+---
+
+## 7. Technology stack
+
+| Concern | Choice | Why |
+|---|---|---|
+| Language | Python 3.12 | Required by the project |
+| Crypto library | PyCryptodome | Used by the project skeleton; provides AES-GCM, RSA-OAEP/PSS, SHA-256, HMAC, HKDF, scrypt |
+| Password hashing | bcrypt | Salted and deliberately slow |
+| Web framework | FastAPI + Uvicorn | Async (WebSockets), automatic request validation with Pydantic, built-in API docs at `/docs` |
+| Data models | Pydantic v2 | One definition of the message format, shared by API and crypto |
+| Database | SQLite + SQLAlchemy | No server to install; enough for a demo |
+| Frontend | React | Component-based; one page per team member |
+| Testing | pytest + FastAPI TestClient | Unit tests per module + end-to-end tests |
+
+---
+
+## 8. Deployment (demo setup)
+
+```
+Browser (React dev server) ──HTTPS/WSS──▶ Uvicorn + FastAPI ──▶ SQLite file
+                                          (certs/cert.pem, key.pem)
+```
+
+- The backend runs with `uvicorn app.main:app --ssl-certfile certs/cert.pem --ssl-keyfile certs/key.pem`.
+- Local certificates are self-signed (or created with `mkcert`) and stay in `certs/`.
+- Settings come from `.env`, loaded by `config.py`.
